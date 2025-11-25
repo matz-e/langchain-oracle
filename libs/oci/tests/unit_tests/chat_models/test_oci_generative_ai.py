@@ -5,7 +5,11 @@
 
 from unittest.mock import MagicMock
 
+import json
 import pytest
+from langchain_core.callbacks import CallbackManager
+from langchain_core.callbacks.base import BaseCallbackHandler
+from langchain_core.callbacks import get_usage_metadata_callback
 from langchain_core.messages import HumanMessage
 from pytest import MonkeyPatch
 
@@ -195,7 +199,7 @@ def test_meta_tool_calling(monkeypatch: MonkeyPatch) -> None:
                                 "time_created": "2025-08-14T10:00:01.100000+00:00",
                             }
                         ),
-                        "model_id": "meta.llama-3-70b-instruct",
+                        "model_id": "meta.llama-3-3-70b-instruct",
                         "model_version": "1.0.0",
                     }
                 ),
@@ -587,3 +591,321 @@ def test_get_provider():
             ChatOCIGenAI(model_id=model_id)._provider.__class__.__name__
             == provider_name
         )
+
+
+@pytest.mark.requires("oci")
+@pytest.mark.parametrize(
+    "test_model_id", ["cohere.command-r-16k", "meta.llama-3.3-70b-instruct"]
+)
+def test_usage_metadata_with_callback(monkeypatch: MonkeyPatch, test_model_id: str) -> None:
+    """Test that usage metadata is correctly extracted and populated via LangChain callback context manager."""
+
+    oci_gen_ai_client = MagicMock()
+    llm = ChatOCIGenAI(model_id=test_model_id, client=oci_gen_ai_client)
+
+    model_id = llm.model_id
+    if model_id is None:
+        raise ValueError("Model ID is required for OCI Generative AI LLM service.")
+
+    provider = model_id.split(".")[0].lower()
+
+    def mocked_response(*args):
+        """Mock OCI response with usage data."""
+        response_text = "Assistant reply with usage."
+        response = None
+        if provider == "cohere":
+            response = MockResponseDict(
+                {
+                    "status": 200,
+                    "data": MockResponseDict(
+                        {
+                            "chat_response": MockResponseDict(
+                                {
+                                    "text": response_text,
+                                    "finish_reason": "completed",
+                                    "is_search_required": None,
+                                    "search_queries": None,
+                                    "citations": None,
+                                    "documents": None,
+                                    "tool_calls": None,
+                                    "usage": MockResponseDict(
+                                        {
+                                            "prompt_tokens": 10,
+                                            "completion_tokens": 15,
+                                            "completion_tokens_details": MockResponseDict({"reasoning_tokens": 5}),
+                                            "total_tokens": 30,
+                                        }
+                                    ),
+                                }
+                            ),
+                            "model_id": "cohere.command-r-16k",
+                            "model_version": "1.0.0",
+                        }
+                    ),
+                    "request_id": "1234567890",
+                    "headers": MockResponseDict({"content-length": "123"}),
+                }
+            )
+        elif provider == "meta":
+            response = MockResponseDict(
+                {
+                    "status": 200,
+                    "data": MockResponseDict(
+                        {
+                            "chat_response": MockResponseDict(
+                                {
+                                    "api_format": "GENERIC",
+                                    "choices": [
+                                        MockResponseDict(
+                                            {
+                                                "message": MockResponseDict(
+                                                {
+                                                    "role": "ASSISTANT",
+                                                    "name": None,
+                                                    "content": [
+                                                        MockResponseDict(
+                                                            {
+                                                                "text": response_text,
+                                                                "type": "TEXT",
+                                                            }
+                                                        )
+                                                    ],
+                                                    "tool_calls": None,
+                                                }
+                                            ),
+                                            "finish_reason": "completed",
+                                        }
+                                    )
+                                ],
+                                "time_created": "2025-08-14T10:00:01.100000+00:00",
+                                "usage": MockResponseDict(
+                                    {
+                                        "prompt_tokens": 12,
+                                        "completion_tokens": 18,
+                                        "completion_tokens_details": MockResponseDict({"reasoning_tokens": 3}),
+                                        "total_tokens": 33,
+                                    }
+                                ),
+                            }
+                        ),
+                        "model_id": "meta.llama-3.3-70b-instruct",
+                        "model_version": "1.0.0",
+                    }
+                ),
+                "request_id": "1234567890",
+                "headers": MockResponseDict({"content-length": "123"}),
+            )
+        return response
+
+    monkeypatch.setattr(llm.client, "chat", mocked_response)
+
+    messages = [HumanMessage(content="Test usage extraction.")]
+    usage_callback = get_usage_metadata_callback()
+
+    # Use LangChain's CallbackManager context manager to run the invoke with the callback
+    with CallbackManager([usage_callback]) as cb_mgr:
+        result = llm.invoke(messages, config={"callbacks": cb_mgr})
+
+    # Assert the response content
+    assert result.content == "Assistant reply with usage."
+
+    # Assert usage_metadata is populated on the returned message
+    expected_usage = {
+        "input_tokens": 10 if provider == "cohere" else 12,
+        "output_tokens": 20 if provider == "cohere" else 21,  # Includes reasoning_tokens
+        "total_tokens": 30 if provider == "cohere" else 33,
+    }
+    assert result.usage_metadata == expected_usage
+
+    # Assert the callback handler captured the same usage metadata
+    assert usage_callback.usage == expected_usage
+
+
+@pytest.mark.requires("oci")
+@pytest.mark.parametrize(
+    "test_model_id", ["cohere.command-r-16k", "meta.llama-3.3-70b-instruct"]
+)
+def test_streaming_chat(monkeypatch: MonkeyPatch, test_model_id: str) -> None:
+    """Test streaming chat responses for OCI Generative AI models."""
+    oci_gen_ai_client = MagicMock()
+    llm = ChatOCIGenAI(model_id=test_model_id, client=oci_gen_ai_client, is_stream=True)
+
+    model_id = llm.model_id
+    if model_id is None:
+        raise ValueError("Model ID is required for OCI Generative AI LLM service.")
+
+    provider = model_id.split(".")[0].lower()
+
+    class MockEvent:
+        def __init__(self, data):
+            self.data = data
+
+    class MockEvents:
+        def __init__(self, events_data):
+            self.events_data = events_data
+            self.index = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self.index < len(self.events_data):
+                event = MockEvent(json.dumps(self.events_data[self.index]))
+                self.index += 1
+                return event
+            else:
+                raise StopIteration
+
+    def mocked_response(*args):
+        """Mock streaming response."""
+        if provider == "cohere":
+            events_data = [
+                {"text": "Hello", "finishReason": None},
+                {"text": " world", "finishReason": None},
+                {"finishReason": "completed"}
+            ]
+        elif provider == "meta":
+            events_data = [
+                {"message": {"content": [{"text": "Hello"}]}},
+                {"message": {"content": [{"text": " world"}]}},
+                {"finishReason": "completed"}
+            ]
+        response = MockResponseDict({
+            "data": MockResponseDict({"events": MockEvents(events_data)})
+        })
+        return response
+
+    monkeypatch.setattr(llm.client, "chat", mocked_response)
+
+    messages = [HumanMessage(content="Say hello")]
+
+    chunks = list(llm.stream(messages))
+    assert len(chunks) == 3
+    full_content = "".join(chunk.message.content for chunk in chunks if chunk.message.content)
+    assert full_content == "Hello world"
+    assert chunks[-1].generation_info["finish_reason"] == "completed"
+
+
+@pytest.mark.requires("oci")
+def test_streaming_with_tool_calls(monkeypatch: MonkeyPatch) -> None:
+    """Test streaming with tool calls for Meta models."""
+    oci_gen_ai_client = MagicMock()
+    llm = ChatOCIGenAI(model_id="meta.llama-3.3-70b-instruct", client=oci_gen_ai_client, is_stream=True)
+
+    class MockEvent:
+        def __init__(self, data):
+            self.data = data
+
+    class MockEvents:
+        def __init__(self, events_data):
+            self.events_data = events_data
+            self.index = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self.index < len(self.events_data):
+                event = MockEvent(json.dumps(self.events_data[self.index]))
+                self.index += 1
+                return event
+            else:
+                raise StopIteration
+
+    def mocked_response(*args):
+        """Mock streaming response with tool calls."""
+        events_data = [
+            {"message": {"content": [{"text": "Let me check"}]}},
+            {"message": {"toolCalls": [{"name": "get_weather", "arguments": '{"location": "NYC"}', "id": "call_1"}]}},
+            {"finishReason": "completed"}
+        ]
+        response = MockResponseDict({
+            "data": MockResponseDict({"events": MockEvents(events_data)})
+        })
+        return response
+
+    monkeypatch.setattr(llm.client, "chat", mocked_response)
+
+    def get_weather(location: str) -> str:
+        """Get weather."""
+        return f"Weather in {location}"
+
+    messages = [HumanMessage(content="What's the weather?")]
+    llm_with_tools = llm.bind_tools([get_weather])
+
+    chunks = list(llm_with_tools.stream(messages))
+    assert len(chunks) >= 2
+    tool_call_chunks = [chunk for chunk in chunks if chunk.message.tool_call_chunks]
+    assert len(tool_call_chunks) > 0
+    assert tool_call_chunks[0].message.tool_call_chunks[0]["name"] == "get_weather"
+
+
+@pytest.mark.requires("oci")
+def test_error_handling_in_streaming(monkeypatch: MonkeyPatch) -> None:
+    """Test error handling during streaming."""
+    oci_gen_ai_client = MagicMock()
+    llm = ChatOCIGenAI(model_id="cohere.command-r-16k", client=oci_gen_ai_client, is_stream=True)
+
+    def mocked_response(*args):
+        """Mock response that raises an exception."""
+        raise Exception("Network error")
+
+    monkeypatch.setattr(llm.client, "chat", mocked_response)
+
+    messages = [HumanMessage(content="Test message")]
+
+    with pytest.raises(Exception, match="Network error"):
+        list(llm.stream(messages))
+
+
+@pytest.mark.requires("oci")
+def test_callback_integration_in_streaming(monkeypatch: MonkeyPatch) -> None:
+    """Test callback integration during streaming."""
+    oci_gen_ai_client = MagicMock()
+    llm = ChatOCIGenAI(model_id="cohere.command-r-16k", client=oci_gen_ai_client, is_stream=True)
+
+    class MockEvent:
+        def __init__(self, data):
+            self.data = data
+
+    class MockEvents:
+        def __init__(self, events_data):
+            self.events_data = events_data
+            self.index = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self.index < len(self.events_data):
+                event = MockEvent(json.dumps(self.events_data[self.index]))
+                self.index += 1
+                return event
+            else:
+                raise StopIteration
+
+    def mocked_response(*args):
+        events_data = [
+            {"text": "Streaming", "finishReason": None},
+            {"finishReason": "completed"}
+        ]
+        response = MockResponseDict({
+            "data": MockResponseDict({"events": MockEvents(events_data)})
+        })
+        return response
+
+    monkeypatch.setattr(llm.client, "chat", mocked_response)
+
+    messages = [HumanMessage(content="Test streaming")]
+
+    callback_called = False
+
+    class TestCallback(BaseCallbackHandler):
+        def on_llm_new_token(self, token: str, **kwargs) -> None:
+            nonlocal callback_called
+            callback_called = True
+            assert token == "Streaming"
+
+    callback = TestCallback()
+    list(llm.stream(messages, run_manager=CallbackManager([callback])))
+    assert callback_called
