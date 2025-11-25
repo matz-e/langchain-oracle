@@ -133,6 +133,11 @@ class Provider(ABC):
         ...
 
     @abstractmethod
+    def chat_usage_info(self, response: Any) -> Dict[str, Any]:
+        """Extract usage metadata from a provider's response."""
+        ...
+
+    @abstractmethod
     def chat_stream_generation_info(self, event_data: Dict) -> Dict[str, Any]:
         """Extract generation metadata from a chat stream event."""
         ...
@@ -248,6 +253,19 @@ class CohereProvider(Provider):
                 self.chat_tool_calls(response)
             )
         return generation_info
+
+    def chat_usage_info(self, response: Any) -> Dict[str, Any]:
+        usage_metadata: Dict[str, Any] = {
+            "input_tokens": response.data.chat_response.usage.prompt_tokens,
+            "output_tokens": response.data.chat_response.usage.completion_tokens
+            + getattr(
+                response.data.chat_response.usage.completion_tokens_details,
+                "reasoning_tokens",
+                0,
+            ),
+            "total_tokens": response.data.chat_response.usage.total_tokens,
+        }
+        return usage_metadata
 
     def chat_stream_generation_info(self, event_data: Dict) -> Dict[str, Any]:
         """Extract generation info from a Cohere chat stream event."""
@@ -367,9 +385,7 @@ class CohereProvider(Provider):
                     self.oci_chat_message[self.get_role(msg)](
                         tool_results=[
                             self.oci_tool_result(
-                                call=self.oci_tool_call(
-                                    name=msg.name, parameters={}
-                                ),
+                                call=self.oci_tool_call(name=msg.name, parameters={}),
                                 outputs=[{"output": msg.content}],
                             )
                         ],
@@ -381,9 +397,15 @@ class CohereProvider(Provider):
         for i, message in enumerate(messages[::-1]):
             current_turn.append(message)
             if isinstance(message, HumanMessage):
-                if len(messages) > i and isinstance(messages[len(messages) - i - 2], ToolMessage):
+                if len(messages) > i and isinstance(
+                    messages[len(messages) - i - 2], ToolMessage
+                ):
                     # add dummy message REPEATING the tool_result to avoid the error about ToolMessage needing to be followed by an AI message
-                    oci_chat_history.append(self.oci_chat_message['CHATBOT'](message=messages[len(messages) - i - 2].content))
+                    oci_chat_history.append(
+                        self.oci_chat_message["CHATBOT"](
+                            message=messages[len(messages) - i - 2].content
+                        )
+                    )
                 break
         current_turn = list(reversed(current_turn))
 
@@ -607,6 +629,19 @@ class GenericProvider(Provider):
                 self.chat_tool_calls(response)
             )
         return generation_info
+
+    def chat_usage_info(self, response: Any) -> Dict[str, Any]:
+        usage_metadata: Dict[str, Any] = {
+            "input_tokens": response.data.chat_response.usage.prompt_tokens,
+            "output_tokens": response.data.chat_response.usage.completion_tokens
+            + getattr(
+                response.data.chat_response.usage.completion_tokens_details,
+                "reasoning_tokens",
+                0,
+            ),
+            "total_tokens": response.data.chat_response.usage.total_tokens,
+        }
+        return usage_metadata
 
     def chat_stream_generation_info(self, event_data: Dict) -> Dict[str, Any]:
         """Extract generation metadata from Meta chat stream event."""
@@ -934,6 +969,7 @@ class GenericProvider(Provider):
 
 class MetaProvider(GenericProvider):
     """Provider for Meta models. This provider is for backward compatibility."""
+
     pass
 
 
@@ -1186,7 +1222,8 @@ class ChatOCIGenAI(BaseChatModel, OCIGenAIBase):
         elif method == "json_mode":
             llm = self.bind(response_format={"type": "JSON_OBJECT"})
             output_parser = (
-                PydanticOutputParser(pydantic_object=schema)  # type: ignore[type-var, arg-type]
+                # type: ignore[type-var, arg-type]
+                PydanticOutputParser(pydantic_object=schema)
                 if is_pydantic_schema
                 else JsonOutputParser()
             )
@@ -1267,6 +1304,7 @@ class ChatOCIGenAI(BaseChatModel, OCIGenAIBase):
             content = enforce_stop_tokens(content, stop)
 
         generation_info = self._provider.chat_generation_info(response)
+        usage_metadata = self._provider.chat_usage_info(response)
 
         llm_output = {
             "model_id": response.data.model_id,
@@ -1284,6 +1322,7 @@ class ChatOCIGenAI(BaseChatModel, OCIGenAIBase):
             content=content,
             additional_kwargs=generation_info,
             tool_calls=tool_calls,
+            usage_metadata=usage_metadata,
         )
         return ChatResult(
             generations=[
